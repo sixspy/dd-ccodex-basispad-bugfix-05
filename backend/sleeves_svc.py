@@ -33,13 +33,19 @@ class SleevePatch(BaseModel):
 
 @router.get("")
 def list_sleeves(status: str | None = None, user=Depends(current_user)):
-    # BUGFIX-05 埋雷：列表不把自批解冻标成待复核
-    sql = "SELECT * FROM sleeves"
+    # BUGFIX-05 修复（乙路径服务侧）：正式状态只认 sleeves.status；
+    # pending 解冻申请以独立计数联查暴露，绝不把待复核/影子信息渲染成 active 假绿。
+    sql = (
+        "SELECT s.*, ("
+        "SELECT COUNT(*) FROM risk_requests rr WHERE rr.sleeve_id=s.id "
+        "AND rr.action='unfreeze_sleeve' AND rr.status='pending'"
+        ") AS pending_unfreeze_requests FROM sleeves s"
+    )
     args: list = []
     if status:
-        sql += " WHERE status=?"
+        sql += " WHERE s.status=?"
         args.append(status)
-    sql += " ORDER BY id"
+    sql += " ORDER BY s.id"
     with connect() as conn:
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
@@ -50,6 +56,11 @@ def get_sleeve(sid: int, user=Depends(current_user)):
         row = conn.execute("SELECT * FROM sleeves WHERE id=?", (sid,)).fetchone()
         if not row:
             raise HTTPException(404, "策略簿不存在")
+        pending_unfreeze = conn.execute(
+            "SELECT COUNT(*) c FROM risk_requests WHERE sleeve_id=? "
+            "AND action='unfreeze_sleeve' AND status='pending'",
+            (sid,),
+        ).fetchone()["c"]
         positions = [
             dict(r)
             for r in conn.execute("SELECT * FROM positions WHERE sleeve_id=?", (sid,)).fetchall()
@@ -57,7 +68,12 @@ def get_sleeve(sid: int, user=Depends(current_user)):
         margin = row_to_dict(
             conn.execute("SELECT * FROM margin_states WHERE sleeve_id=?", (sid,)).fetchone()
         )
-        return {**dict(row), "positions": positions, "margin": margin}
+        return {
+            **dict(row),
+            "pending_unfreeze_requests": pending_unfreeze,
+            "positions": positions,
+            "margin": margin,
+        }
 
 
 @router.post("")

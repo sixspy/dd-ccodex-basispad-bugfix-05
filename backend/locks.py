@@ -1,6 +1,7 @@
 """写路径资源锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -30,6 +31,31 @@ def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: in
         "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
         (resource, holder, reason, now + ttl_sec),
     )
+
+
+def acquire_decision_lock(
+    conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120
+) -> None:
+    """决策写口互斥原语（风控自批互斥）。
+
+    与 acquire_lock 的「先查后删再插」不同，这里靠 write_locks.resource
+    的 UNIQUE 约束做原子占位：并发决策只有一路 INSERT 成功，败方立刻
+    拿到 IntegrityError 并转 409，不允许双成。holder 须带会话标识，
+    同一用户名的多个会话视为不同持锁方。
+    """
+    now = time.time()
+    conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
+    try:
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+    except sqlite3.IntegrityError:
+        row = conn.execute(
+            "SELECT holder FROM write_locks WHERE resource=?", (resource,)
+        ).fetchone()
+        owner = row["holder"] if row else "another-session"
+        raise HTTPException(409, f"决策锁争用败方: {resource} by {owner}")
 
 
 def release_lock(conn, resource: str, holder: str) -> None:

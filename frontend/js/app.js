@@ -161,7 +161,7 @@ createApp({
       <MarksView v-else-if="page==='marks'" :rows="marks" :mtm="mtm" :instruments="instruments" @refresh="refresh" />
       <MarginView v-else-if="page==='margin'" :states="marginStates" :liqs="liqs" :sleeves="sleeves" @refresh="refresh" />
       <SettleView v-else-if="page==='settle'" :batches="batches" @refresh="refresh" />
-      <RiskView v-else-if="page==='risk'" :limits="riskLimits" :requests="riskRequests" :sleeves="sleeves" @refresh="refresh" />
+      <RiskView v-else-if="page==='risk'" :limits="riskLimits" :requests="riskRequests" :sleeves="sleeves" :user="user" @refresh="refresh" />
       <WalletsView v-else-if="page==='wallets'" :wallets="wallets" :txs="walletTxs" @refresh="refresh" />
       <HistoryView v-else-if="page==='history'" :events="events" />
       <StubsView v-else-if="page==='stubs'" :stubs="stubs" />

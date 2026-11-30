@@ -1,5 +1,5 @@
 window.RiskView = {
-  props: ["limits", "requests", "sleeves"],
+  props: ["limits", "requests", "sleeves", "user"],
   emits: ["refresh"],
   data() {
     return { form: { code: "", sleeve_id: "", action: "freeze_sleeve" }, err: "" };
@@ -18,8 +18,12 @@ window.RiskView = {
       } catch (e) { this.err = e.message; }
     },
     async approve(id) {
+      this.err = "";
       try { await BasisAPI.approveRisk(id); this.$emit("refresh"); }
       catch (e) { this.err = e.message; }
+    },
+    isSelf(r) {
+      return this.user && r.requested_by === this.user.username;
     }
   },
   template: `
@@ -52,12 +56,16 @@ window.RiskView = {
       <div class="row"><button class="btn" @click="submit">提交申请</button></div>
       <div class="err" v-if="err">{{ err }}</div>
       <table style="margin-top:14px">
-        <thead><tr><th>编码</th><th>簿</th><th>动作</th><th>状态</th><th>申请人</th><th></th></tr></thead>
+        <thead><tr><th>编码</th><th>簿</th><th>动作</th><th>状态</th><th>申请人</th><th>审批人</th><th></th></tr></thead>
         <tbody>
           <tr v-for="r in requests" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.action }}</td>
             <td>{{ r.status }}</td><td>{{ r.requested_by }}</td>
-            <td><button class="btn secondary" v-if="r.status==='pending'" @click="approve(r.id)">批准</button></td>
+            <td>{{ r.approved_by || '—' }}</td>
+            <td>
+              <button class="btn secondary" v-if="r.status==='pending' && !isSelf(r)" @click="approve(r.id)">批准</button>
+              <span v-else-if="r.status==='pending' && isSelf(r)" class="tag warn" title="审批人必须与申请人不同，写口已拦截">申请人不得自批</span>
+            </td>
           </tr>
         </tbody>
       </table>

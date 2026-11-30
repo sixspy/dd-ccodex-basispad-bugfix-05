@@ -9,10 +9,26 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
+from locks import acquire_decision_lock, release_lock
 from models import RISK_ACTIONS
 from policies import assert_writable_role
 
 router = APIRouter(prefix="/api/risk", tags=["risk"])
+
+
+class _ContentionLoss(HTTPException):
+    """风控自批互斥败方：仅允许留争用痕，正式区零改。"""
+
+    def __init__(self, stage: str):
+        super().__init__(409, f"审批争用败方（{stage}），正式申请未改")
+        self.stage = stage
+
+
+def _record_contention_trace(rid: int, actor: str, stage: str) -> None:
+    """败方只痕：独立短事务写审计，不触碰任何正式表。"""
+    with connect() as trace_conn:
+        audit(trace_conn, actor, "approve_contention", "risk_request", rid, stage)
+        trace_conn.commit()
 
 
 class LimitBody(BaseModel):
@@ -109,47 +125,71 @@ def create_request(body: RiskReqBody, user=Depends(require_roles("admin", "trade
 
 @router.post("/requests/{rid}/approve")
 def approve_request(rid: int, user=Depends(require_roles("admin"))):
-    with connect() as conn:
-        row = conn.execute("SELECT * FROM risk_requests WHERE id=?", (rid,)).fetchone()
+    # BUGFIX-05 修复（甲路径）：申请人不得自批，写口整笔拒写。
+    # 拦截发生在任何正式写与决策锁之前：正式申请保持 pending、approved_by
+    # 留空、策略簿/限额零改写，且不产生 approve 正式审计痕。
+    with connect() as pre:
+        row = pre.execute("SELECT * FROM risk_requests WHERE id=?", (rid,)).fetchone()
         if not row:
             raise HTTPException(404, "申请不存在")
-        if row["status"] != "pending":
-            raise HTTPException(409, "非 pending")
-        # BUGFIX-05 埋雷：approve 未校验审批人≠申请人
-        # if row["requested_by"] == user["username"]:
-        #     raise HTTPException(409, "禁止自批")
-        payload = json.loads(row["payload_json"] or "{}")
-        now = time.time()
-        if row["action"] == "freeze_sleeve":
-            conn.execute("UPDATE sleeves SET status='frozen' WHERE id=?", (row["sleeve_id"],))
-        elif row["action"] == "unfreeze_sleeve":
-            conn.execute("UPDATE sleeves SET status='active' WHERE id=?", (row["sleeve_id"],))
-        elif row["action"] in ("raise_limit", "cut_limit"):
-            max_pos = float(payload.get("max_position", 0))
-            max_notional = float(payload.get("max_order_notional", 0))
-            inst = payload.get("instrument_id")
-            existing = conn.execute(
-                "SELECT * FROM risk_limits WHERE sleeve_id=? AND IFNULL(instrument_id,-1)=IFNULL(?, -1)",
-                (row["sleeve_id"], inst),
-            ).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE risk_limits SET max_position=?, max_order_notional=? WHERE id=?",
-                    (max_pos, max_notional, existing["id"]),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO risk_limits(sleeve_id,instrument_id,max_position,max_order_notional,status)"
-                    " VALUES(?,?,?,?,?)",
-                    (row["sleeve_id"], inst, max_pos, max_notional, "active"),
-                )
-        conn.execute(
-            "UPDATE risk_requests SET status='approved', approved_by=?, decided_at=? WHERE id=?",
-            (user["username"], now, rid),
-        )
-        audit(conn, user["username"], "approve", "risk_request", rid, row["code"])
-        conn.commit()
-        return {"ok": True, "status": "approved"}
+        if row["requested_by"] == user["username"]:
+            raise HTTPException(409, "申请人与审批人为同一人，禁止自批")
+
+    resource = f"risk_approve:{rid}"
+    # holder 带会话 token：同一用户名的多个会话互视为争用方
+    holder = f"{user['username']}:{user['token']}"
+    with connect() as conn:
+        try:
+            acquire_decision_lock(conn, resource, holder, "risk_approve")
+        except HTTPException:
+            _record_contention_trace(rid, user["username"], "decision_lock")
+            raise
+        try:
+            row = conn.execute("SELECT * FROM risk_requests WHERE id=?", (rid,)).fetchone()
+            if not row:
+                raise HTTPException(404, "申请不存在")
+            if row["status"] != "pending":
+                # 锁内复查落败：胜方已决，本路只留痕，正式区零改
+                raise _ContentionLoss("already_decided")
+            payload = json.loads(row["payload_json"] or "{}")
+            now = time.time()
+            if row["action"] == "freeze_sleeve":
+                conn.execute("UPDATE sleeves SET status='frozen' WHERE id=?", (row["sleeve_id"],))
+            elif row["action"] == "unfreeze_sleeve":
+                conn.execute("UPDATE sleeves SET status='active' WHERE id=?", (row["sleeve_id"],))
+            elif row["action"] in ("raise_limit", "cut_limit"):
+                max_pos = float(payload.get("max_position", 0))
+                max_notional = float(payload.get("max_order_notional", 0))
+                inst = payload.get("instrument_id")
+                existing = conn.execute(
+                    "SELECT * FROM risk_limits WHERE sleeve_id=? AND IFNULL(instrument_id,-1)=IFNULL(?, -1)",
+                    (row["sleeve_id"], inst),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE risk_limits SET max_position=?, max_order_notional=? WHERE id=?",
+                        (max_pos, max_notional, existing["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO risk_limits(sleeve_id,instrument_id,max_position,max_order_notional,status)"
+                        " VALUES(?,?,?,?,?)",
+                        (row["sleeve_id"], inst, max_pos, max_notional, "active"),
+                    )
+            conn.execute(
+                "UPDATE risk_requests SET status='approved', approved_by=?, decided_at=? WHERE id=?",
+                (user["username"], now, rid),
+            )
+            audit(conn, user["username"], "approve", "risk_request", rid, row["code"])
+            conn.commit()
+            return {"ok": True, "status": "approved"}
+        except _ContentionLoss:
+            conn.rollback()
+            _record_contention_trace(rid, user["username"], "already_decided")
+            raise
+        finally:
+            release_lock(conn, resource, holder)
+            conn.commit()
 
 
 @router.post("/requests/{rid}/reject")

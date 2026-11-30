@@ -33,5 +33,11 @@ def timeline(user=Depends(current_user)):
             "SELECT id, code, status, created_at, 'liq' AS kind FROM liquidation_queue ORDER BY id DESC LIMIT 20"
         ).fetchall():
             events.append(dict(r))
+        # BUGFIX-05：风控双人审批进入时间线，申请人/审批人跨表可回溯
+        for r in conn.execute(
+            "SELECT id, code, status, requested_by, approved_by, created_at, "
+            "'risk_request' AS kind FROM risk_requests ORDER BY id DESC LIMIT 20"
+        ).fetchall():
+            events.append(dict(r))
         events.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         return events[:80]
